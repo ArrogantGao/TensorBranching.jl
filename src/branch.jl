@@ -1,5 +1,5 @@
 using OptimalBranching.OptimalBranchingCore: candidate_clauses, covered_items
-using OptimalBranching.OptimalBranchingMIS: removed_vertices, select_region, clause_size
+using OptimalBranching.OptimalBranchingMIS: removed_vertices, removed_vertices_no_neighbors, select_region, clause_size
 
 function ob_region(g::SimpleGraph{Int}, code::DynamicNestedEinsum{Int}, slicer::ContractionTreeSlicer, selector::ScoreRS, size_dict::Dict{Int, Int}, verbose::Int)
 
@@ -229,4 +229,200 @@ function generate_branch(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int},
     re_code_ik = refine(code_ik, size_dict, slicer.refiner, slicer.sc_target, sc0)
 
     return SlicedBranch(MISProblem(g_ik, weights_ik), re_code_ik, r_ik + r0)
+end
+
+function generate_branch_no_reduction(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int}, removed_vertices::Vector{Int}, r0::RT, slicer::ContractionTreeSlicer, size_dict::Dict{Int, Int}) where {INT, VT, RT}
+    g = p.g
+    weights = p.weights
+    g_i, vmap_i = induced_subgraph(g, setdiff(1:nv(g), removed_vertices))
+    weights_i = weights[vmap_i]
+    nv(g_i) == 0 && return SlicedBranch(MISProblem(g_i, weights_i), nothing,r0)
+
+    sc0 = contraction_complexity(code, size_dict).sc
+
+    code_i = update_code(g_i, code, vmap_i)
+    re_code_i = refine(code_i, size_dict, slicer.refiner, slicer.sc_target, sc0)
+
+    return SlicedBranch(MISProblem(g_i, weights_i), re_code_i, r0)
+end
+
+function generate_subsets_no_neighbors(g::SimpleGraph{Int}, tbl::BranchingTable, region::Vector{Int})
+
+    candidates = candidate_clauses(tbl)
+
+    dict_rvs = Dict{Vector{Int}, Vector{Int}}()
+    for (i, clause) in enumerate(candidates)
+        rv = sort!(removed_vertices_no_neighbors(region, g, clause))
+        if haskey(dict_rvs, rv)
+            push!(dict_rvs[rv], i)
+        else
+            dict_rvs[rv] = [i]
+        end
+    end
+
+    rvs0 = collect(keys(dict_rvs))
+    rvs = Vector{Vector{Int}}()
+    subsets = Vector{Vector{Int}}()
+    candidates_aligned = Vector{typeof(candidates[1])}()  # Aligned with rvs
+    for (i, rv) in enumerate(rvs0)
+        clauses_ids = dict_rvs[rv]
+        for j in clauses_ids
+            push!(subsets, covered_items(tbl.table, candidates[j]))
+            push!(rvs, rv)
+            push!(candidates_aligned, candidates[j])  # Keep candidates aligned with rvs
+        end
+    end
+
+    return candidates_aligned, subsets, rvs
+end
+
+function set_cover_exactlyone(solver::GreedyBrancher, losses::Vector{Float64}, subsets::Vector{Vector{Int}}, n_clauses::Int)
+    return weighted_minimum_set_cover_exactlyone(solver.setcover_solver, losses, subsets, n_clauses)
+end
+
+function optimal_branches_ground_counting(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, slicer::ContractionTreeSlicer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT}
+
+    cc = contraction_complexity(code, size_dict)
+    (verbose ≥ 2) && (@info "solving g: $(nv(p.g)), $(ne(p.g)), code complexity: tc = $(cc.tc), sc = $(cc.sc)")
+
+    tbl = branching_table_ground_counting(p, slicer.table_solver, region)
+    (verbose ≥ 2) && (@info "table: $(length(tbl.table))")
+
+    # special case: find reduction
+    reduction = OptimalBranchingCore.intersect_clauses(tbl, :dfs)
+    if !isempty(reduction)
+        c = reduction[1]
+        new_branch = generate_branch_no_reduction(p, code, sort!(removed_vertices(region, p.g, c)), clause_size(p.weights, c.val & c.mask, region), slicer, size_dict)
+        return [add_r(new_branch, r)]
+    end
+
+    # Use generate_subsets_counting for ground counting to properly handle separate_rows=true
+    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
+
+    losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
+
+    ## calculate the loss and select the best ones
+    optimal_branches_ids = set_cover_exactlyone(slicer.brancher, losses, subsets, length(tbl.table))
+
+    (verbose ≥ 2) && (@info "length of optimal branches: $(length(optimal_branches_ids))")
+
+    brs = Vector{SlicedBranch}() # brs for branches
+    for i in optimal_branches_ids
+        new_branch = generate_branch_no_reduction(p, code, rvs[i], residuals[i], slicer, size_dict)
+        (verbose ≥ 2) && (@info "branching id = $i, g: $(nv(new_branch.p.g)), $(ne(new_branch.p.g)), rv = $(rvs[i])")
+        (verbose ≥ 2) && (cc_ik = complexity(new_branch); @info "rethermalized code complexity: tc = $(cc_ik.tc), sc = $(cc_ik.sc)")
+
+        push!(brs, add_r(new_branch, r))
+    end
+    return brs
+end
+
+function optimal_branches_ground_counting_induced_sparsity(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, primal_bound::T, slicer::ContractionTreeSlicer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT, T}
+
+    cc = contraction_complexity(code, size_dict)
+    (verbose ≥ 2) && (@info "solving g: $(nv(p.g)), $(ne(p.g)), code complexity: tc = $(cc.tc), sc = $(cc.sc)")
+
+    tbl0 = branching_table_ground_counting_induced_sparsity(p, slicer.table_solver, region, primal_bound)
+    (verbose ≥ 2) && (@info "table: $(length(tbl0.table))")
+
+
+    # Filter tbl0.table rows based on LP bound
+    # Each row contains only one bitstring
+    if primal_bound > 0
+        filtered_table = Vector{Vector{eltype(tbl0.table[1])}}()
+        n = tbl0.bit_length
+        INT_TYPE = eltype(tbl0.table[1][1])
+
+        # Create a mask with all n bits set to 1
+        all_mask = (INT_TYPE(1) << n) - INT_TYPE(1)
+
+        for i in 1:length(tbl0.table)
+            # Each row has only one bitstring
+            bs = tbl0.table[i][1]
+            clause = OptimalBranchingCore.Clause(all_mask, bs)
+            rv = sort!(removed_vertices(region, p.g, clause))
+            # Compute LP bound with removed vertices
+            g_i, vmap_i = induced_subgraph(p.g, setdiff(1:nv(p.g), rv))
+            r_i = clause_size(p.weights, bs & all_mask, region)
+            LP_bound = LP_MWIS_with_reduction(g_i, p.weights[vmap_i]) + r + r_i
+            if LP_bound > primal_bound - 0.0001
+                push!(filtered_table, tbl0.table[i])
+            end
+        end
+        if isempty(filtered_table)
+            push!(filtered_table, tbl0.table[1])
+        end
+        println("tbl0_rows:",length(tbl0.table), " filtered_rows:",length(filtered_table))
+        # Create BranchingTable from filtered table rows
+        tbl = OptimalBranchingCore.BranchingTable(tbl0.bit_length, filtered_table)
+    else
+        tbl = tbl0
+    end
+    # special case: find reduction
+    reduction = OptimalBranchingCore.intersect_clauses(tbl, :dfs)
+    if !isempty(reduction)
+        c = reduction[1]
+        new_branch = generate_branch_no_reduction(p, code, sort!(removed_vertices(region, p.g, c)), clause_size(p.weights, c.val & c.mask, region), slicer, size_dict)
+        return [add_r(new_branch, r)]
+    end
+
+    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
+
+    losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
+
+    ## calculate the loss and select the best ones
+    optimal_branches_ids = set_cover_exactlyone(slicer.brancher, losses, subsets, length(tbl.table))
+
+    (verbose ≥ 2) && (@info "length of optimal branches: $(length(optimal_branches_ids))")
+
+    brs = Vector{SlicedBranch}() # brs for branches
+    for i in optimal_branches_ids
+        new_branch = generate_branch_no_reduction(p, code, rvs[i], residuals[i], slicer, size_dict)
+        (verbose ≥ 2) && (@info "branching id = $i, g: $(nv(new_branch.p.g)), $(ne(new_branch.p.g)), rv = $(rvs[i])")
+        (verbose ≥ 2) && (cc_ik = complexity(new_branch); @info "rethermalized code complexity: tc = $(cc_ik.tc), sc = $(cc_ik.sc)")
+
+        push!(brs, add_r(new_branch, r))
+    end
+    return brs
+end
+
+function optimal_branches_counting(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, slicer::ContractionTreeSlicer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT}
+
+    cc = contraction_complexity(code, size_dict)
+    (verbose ≥ 2) && (@info "solving g: $(nv(p.g)), $(ne(p.g)), code complexity: tc = $(cc.tc), sc = $(cc.sc)")
+
+    tbl = branching_table_counting(p, slicer.table_solver, region)
+    (verbose ≥ 2) && (@info "table: $(length(tbl.table))")
+
+    # special case: find reduction
+    reduction = OptimalBranchingCore.intersect_clauses(tbl, :dfs)
+    if !isempty(reduction)
+        c = reduction[1]
+        new_branch = generate_branch_no_reduction(p, code, sort!(removed_vertices(region, p.g, c)), clause_size(p.weights, c.val & c.mask, region), slicer, size_dict)
+        return [add_r(new_branch, r)]
+    end
+
+    # Use generate_subsets_counting for counting to properly handle separate_rows=true
+    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
+
+    losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
+
+    ## calculate the loss and select the best ones
+    optimal_branches_ids = set_cover_exactlyone(slicer.brancher, losses, subsets, length(tbl.table))
+
+    (verbose ≥ 2) && (@info "length of optimal branches: $(length(optimal_branches_ids))")
+
+    brs = Vector{SlicedBranch}() # brs for branches
+    for i in optimal_branches_ids
+        new_branch = generate_branch_no_reduction(p, code, rvs[i], residuals[i], slicer, size_dict)
+        (verbose ≥ 2) && (@info "branching id = $i, g: $(nv(new_branch.p.g)), $(ne(new_branch.p.g)), rv = $(rvs[i])")
+        (verbose ≥ 2) && (cc_ik = complexity(new_branch); @info "rethermalized code complexity: tc = $(cc_ik.tc), sc = $(cc_ik.sc)")
+
+        push!(brs, add_r(new_branch, r))
+    end
+
+    return brs
 end

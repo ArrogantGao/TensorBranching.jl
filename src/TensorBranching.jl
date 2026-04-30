@@ -36,6 +36,7 @@ export induced_spin_glass_subproblem
 export kernelize, initialize_code, contract_slices
 export slice, slice_bfs, slice_bfs_rw, slice_dfs_lp
 export dynamic_ob_mis
+export optimal_branches_ground_counting, optimal_branches_ground_counting_induced_sparsity, optimal_branches_counting
 
 #io
 export saveslices, loadslices
