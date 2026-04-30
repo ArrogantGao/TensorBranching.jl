@@ -1,5 +1,6 @@
 using OptimalBranching.OptimalBranchingCore: candidate_clauses, covered_items
 using OptimalBranching.OptimalBranchingMIS: removed_vertices, removed_vertices_no_neighbors, select_region, clause_size
+using OptimalBranching.OptimalBranchingSpinGlass: SpinGlassProblem
 
 function ob_region(g::SimpleGraph{Int}, code::DynamicNestedEinsum{Int}, slicer::ContractionTreeSlicer, selector::ScoreRS, size_dict::Dict{Int, Int}, verbose::Int)
 
@@ -425,4 +426,175 @@ function optimal_branches_counting(p::MISProblem{INT, VT}, code::DynamicNestedEi
     end
 
     return brs
+end
+function optimal_branches_ground_counting_induced_sparsity(p::SpinGlassProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, primal_bound::T, slicer::ContractionTreeSlicer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT, T}
+
+    cc = contraction_complexity(code, size_dict)
+    (verbose ≥ 2) && (@info "solving g: $(nv(p.g)), $(ne(p.g)), code complexity: tc = $(cc.tc), sc = $(cc.sc)")
+
+    tbl0 = OptimalBranchingCore.branching_table_ground_counting_induced_sparsity(p, slicer.table_solver, region, primal_bound)
+    (verbose ≥ 2) && (@info "table: $(length(tbl0.table))")
+
+    if primal_bound > 0
+        filtered_table = Vector{Vector{eltype(tbl0.table[1])}}()
+        n = tbl0.bit_length
+        INT_TYPE = eltype(tbl0.table[1][1])
+        all_mask = (INT_TYPE(1) << n) - INT_TYPE(1)
+
+        for i in 1:length(tbl0.table)
+            bs = tbl0.table[i][1]
+            clause = OptimalBranchingCore.Clause(all_mask, bs)
+            rv = sort!(removed_vertices_no_neighbors(region, p.g, clause))
+            g_i, vmap_i = induced_subgraph(p.g, setdiff(1:nv(p.g), rv))
+            J_i, h_i, r_i = induced_spin_glass_subproblem(p.g, g_i, vmap_i, p.J, p.h, bs & all_mask, rv, region)
+            LP_bound = spinglass_linear_LP_bound(g_i, J_i, h_i) + r + r_i
+            if LP_bound > primal_bound - 0.0001
+                push!(filtered_table, tbl0.table[i])
+            end
+        end
+        if isempty(filtered_table)
+            push!(filtered_table, tbl0.table[1])
+        end
+        (verbose ≥ 2) && (@info "tbl0_rows: $(length(tbl0.table)), filtered_rows: $(length(filtered_table))")
+        tbl = OptimalBranchingCore.BranchingTable(tbl0.bit_length, filtered_table)
+    else
+        tbl = tbl0
+    end
+
+    reduction = OptimalBranchingCore.intersect_clauses(tbl, :dfs)
+    if !isempty(reduction)
+        c = reduction[1]
+        new_branch = generate_branch_no_reduction_spin_glass(p, code, sort!(removed_vertices_no_neighbors(region, p.g, c)), c.val, slicer, size_dict, region)
+        return [add_r(new_branch, r)]
+    end
+
+    candidates, subsets, rvs = generate_subsets_no_neighbors(p.g, tbl, region)
+    (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
+
+    losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
+    optimal_branches_ids = set_cover_exactlyone(slicer.brancher, losses, subsets, length(tbl.table))
+
+    (verbose ≥ 2) && (@info "length of optimal branches: $(length(optimal_branches_ids))")
+
+    brs = Vector{SlicedBranch}()
+    for i in optimal_branches_ids
+        new_branch = generate_branch_no_reduction_spin_glass(p, code, rvs[i], candidates[i].val, slicer, size_dict, region)
+        (verbose ≥ 2) && (@info "branching id = $i, g: $(nv(new_branch.p.g)), $(ne(new_branch.p.g)), rv = $(rvs[i])")
+        (verbose ≥ 2) && (cc_ik = complexity(new_branch); @info "rethermalized code complexity: tc = $(cc_ik.tc), sc = $(cc_ik.sc)")
+        push!(brs, add_r(new_branch, r))
+    end
+
+    return brs
+end
+
+function optimal_branches_ground_induced_sparsity(p::SpinGlassProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, primal_bound::T, slicer::ContractionTreeSlicer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT, T}
+
+    cc = contraction_complexity(code, size_dict)
+    (verbose ≥ 2) && (@info "solving g: $(nv(p.g)), $(ne(p.g)), code complexity: tc = $(cc.tc), sc = $(cc.sc)")
+
+    tbl0 = OptimalBranchingCore.branching_table_ground_induced_sparsity(p, slicer.table_solver, region, primal_bound)
+    (verbose ≥ 2) && (@info "table: $(length(tbl0.table))")
+
+    if primal_bound > 0
+        filtered_table = Vector{Vector{eltype(tbl0.table[1])}}()
+        n = tbl0.bit_length
+        INT_TYPE = eltype(tbl0.table[1][1])
+        all_mask = (INT_TYPE(1) << n) - INT_TYPE(1)
+
+        for i in 1:length(tbl0.table)
+            filtered_row = eltype(tbl0.table[1])[]
+            for bs in tbl0.table[i]
+                clause = OptimalBranchingCore.Clause(all_mask, bs)
+                rv = sort!(removed_vertices_no_neighbors(region, p.g, clause))
+                g_i, vmap_i = induced_subgraph(p.g, setdiff(1:nv(p.g), rv))
+                J_i, h_i, r_i = induced_spin_glass_subproblem(p.g, g_i, vmap_i, p.J, p.h, bs & all_mask, rv, region)
+                LP_bound = spinglass_linear_LP_bound(g_i, J_i, h_i) + r + r_i
+                if LP_bound > primal_bound - 0.0001
+                    push!(filtered_row, bs)
+                end
+            end
+            if !isempty(filtered_row)
+                push!(filtered_table, filtered_row)
+            end
+        end
+        if isempty(filtered_table)
+            push!(filtered_table, tbl0.table[1])
+        end
+        (verbose ≥ 2) && (@info "tbl0_rows: $(length(tbl0.table)), filtered_rows: $(length(filtered_table))")
+        tbl = OptimalBranchingCore.BranchingTable(tbl0.bit_length, filtered_table)
+    else
+        tbl = tbl0
+    end
+
+    reduction = OptimalBranchingCore.intersect_clauses(tbl, :dfs)
+    if !isempty(reduction)
+        c = reduction[1]
+        new_branch = generate_branch_no_reduction_spin_glass(p, code, sort!(removed_vertices_no_neighbors(region, p.g, c)), c.val, slicer, size_dict, region)
+        return [add_r(new_branch, r)]
+    end
+
+    candidates, subsets, rvs = generate_subsets_no_neighbors(p.g, tbl, region)
+    (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
+
+    losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
+    optimal_branches_ids = set_cover(slicer.brancher, losses, subsets, length(tbl.table))
+
+    (verbose ≥ 2) && (@info "length of optimal branches: $(length(optimal_branches_ids))")
+
+    brs = Vector{SlicedBranch}()
+    for i in optimal_branches_ids
+        new_branch = generate_branch_no_reduction_spin_glass(p, code, rvs[i], candidates[i].val, slicer, size_dict, region)
+        (verbose ≥ 2) && (@info "branching id = $i, g: $(nv(new_branch.p.g)), $(ne(new_branch.p.g)), rv = $(rvs[i])")
+        (verbose ≥ 2) && (cc_ik = complexity(new_branch); @info "rethermalized code complexity: tc = $(cc_ik.tc), sc = $(cc_ik.sc)")
+        push!(brs, add_r(new_branch, r))
+    end
+
+    return brs
+end
+
+function generate_branch_no_reduction_spin_glass(p::SpinGlassProblem{INT, VT}, code::DynamicNestedEinsum{Int}, removed_vertices::Vector{Int}, val, slicer::ContractionTreeSlicer, size_dict::Dict{Int, Int}, region::Vector{Int}) where {INT, VT}
+    g = p.g
+    r = 0.0
+    g_i, vmap_i = induced_subgraph(g, setdiff(1:nv(g), removed_vertices))
+
+    edge_idx_map = Dict{Tuple{Int, Int}, Int}()
+    for (idx, e) in enumerate(edges(g))
+        u, w = src(e), dst(e)
+        edge_idx_map[(u, w)] = idx
+        edge_idx_map[(w, u)] = idx
+    end
+
+    h = copy(p.h)
+    J = copy(p.J)
+    for v in removed_vertices
+        k = findfirst(==(v), region)
+        if k === nothing
+            error("Vertex $v not found in region")
+        end
+        if readbit(val, k) == 1  # s_i = -1
+            r += -h[v]
+            for n in neighbors(g, v)
+                edge_idx = edge_idx_map[(v, n)]
+                h[n] += -J[edge_idx]
+                J[edge_idx] = 0.0
+            end
+        else  # s_i = 1
+            r += h[v]
+            for n in neighbors(g, v)
+                edge_idx = edge_idx_map[(v, n)]
+                h[n] += J[edge_idx]
+                J[edge_idx] = 0.0
+            end
+        end
+    end
+
+    J_i, h_i = map_spin_glass_weights(g, g_i, vmap_i, J, h)
+    nv(g_i) == 0 && return SlicedBranch(SpinGlassProblem(g_i, J_i, h_i), nothing, r)
+
+    sc0 = contraction_complexity(code, size_dict).sc
+
+    code_i = update_code(g_i, code, vmap_i)
+    re_code_i = refine(code_i, size_dict, slicer.refiner, slicer.sc_target, sc0)
+
+    return SlicedBranch(SpinGlassProblem(g_i, J_i, h_i), re_code_i, r)
 end
