@@ -72,6 +72,31 @@ function generate_subsets(g::SimpleGraph{Int}, weights::VT, tbl::BranchingTable,
     return subsets, rvs, residuals
 end
 
+# Per-clause subset variant: one entry per candidate (no rv-merge, no
+# unique-over-items), preserving the multiplicity required by counting
+# branchers. Compared with `generate_subsets`, this returns more entries
+# (potentially with duplicate `rv` lists) and finer-grained `subsets` (one
+# clause's covered_items each, not the union over all clauses sharing the
+# same rv). `optimal_branches` (MIS-size) keeps using the merged variant;
+# `optimal_branches_counting` uses this one so the IS-counting sums match
+# ground truth.
+function generate_subsets_per_clause(g::SimpleGraph{Int}, weights::VT, tbl::BranchingTable, region::Vector{Int}) where VT
+
+    candidates = candidate_clauses(tbl)
+
+    rvs = Vector{Vector{Int}}()
+    subsets = Vector{Vector{Int}}()
+    residuals = Vector{eltype(weights)}()
+    for clause in candidates
+        rv = sort!(removed_vertices(region, g, clause))
+        push!(rvs, rv)
+        push!(subsets, covered_items(tbl.table, clause))
+        push!(residuals, clause_size(weights, clause.val & clause.mask, region))
+    end
+
+    return subsets, rvs, residuals
+end
+
 function optimal_branches(p::MISProblem{INT, VT}, code::DynamicNestedEinsum{Int}, r::RT, slicer::ContractionTreeSlicer, reducer::AbstractReducer, region::Vector{Int}, size_dict::Dict{Int, Int}, verbose::Int) where {INT, VT, RT}
 
     cc = contraction_complexity(code, size_dict)
@@ -298,7 +323,7 @@ function optimal_branches_ground_counting(p::MISProblem{INT, VT}, code::DynamicN
     end
 
     # Use generate_subsets_counting for ground counting to properly handle separate_rows=true
-    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    subsets, rvs, residuals = generate_subsets_per_clause(p.g, p.weights, tbl, region)
     (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
 
     losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
@@ -368,7 +393,7 @@ function optimal_branches_ground_counting_induced_sparsity(p::MISProblem{INT, VT
         return [add_r(new_branch, r)]
     end
 
-    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    subsets, rvs, residuals = generate_subsets_per_clause(p.g, p.weights, tbl, region)
     (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
 
     losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)
@@ -406,7 +431,7 @@ function optimal_branches_counting(p::MISProblem{INT, VT}, code::DynamicNestedEi
     end
 
     # Use generate_subsets_counting for counting to properly handle separate_rows=true
-    subsets, rvs, residuals = generate_subsets(p.g, p.weights, tbl, region)
+    subsets, rvs, residuals = generate_subsets_per_clause(p.g, p.weights, tbl, region)
     (verbose ≥ 2) && (@info "candidates: $(length(rvs))")
 
     losses = slicer_loss(p.g, code, rvs, slicer.brancher, slicer.sc_target, size_dict)

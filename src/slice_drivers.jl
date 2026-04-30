@@ -422,3 +422,103 @@ function _slice_single_spin_glass_ground_counting(slice::ST, primal_bound::Float
 
     return new_slices, new_scs
 end
+
+# SpinGlass ground-counting LP-bound-pruned driver. Mirrors
+# slice_dfs_lp_ground_counting(::MISProblem, ...) but routes primal/bound
+# computation through the symbol-dispatched QIP_solver_* layer
+# (qip_solver = :scip by default; :gurobi / :cplex via package extensions).
+function slice_dfs_lp_ground_counting(p::SpinGlassProblem{INT, VT}, slicer::ContractionTreeSlicer, code::DynamicNestedEinsum{Int}, usecuda::Bool, verbose::Int;
+                                       on_finished_slice = nothing,
+                                       qip_solver::Symbol = :scip) where {INT, VT}
+    initial_branch = SlicedBranch(p, code, zero(eltype(p.J)))
+    unfinished_slices = SlicedBranch[initial_branch]
+    finished_slices = SlicedBranch[]
+    scs = [complexity(initial_branch).sc]
+    size_dict = uniformsize(uncompress(initial_branch.code), 2)
+
+    lp_bound = QIP_solver_bound(initial_branch.p.g, initial_branch.p.J, initial_branch.p.h; solver=qip_solver, time_limit=300.0)
+    primal_bound = 0.0
+    finished_count = 0
+
+    verbose ≥ 1 && @info "initial lp_bound: $lp_bound"
+
+    while !isempty(unfinished_slices)
+        branch_to_slice = popfirst!(unfinished_slices)
+        sc_to_slice = popfirst!(scs)
+
+        verbose ≥ 1 && @info "slicing branch with sc: $sc_to_slice"
+
+        cc = complexity(branch_to_slice)
+        if cc.sc ≤ slicer.sc_target
+            push!(finished_slices, branch_to_slice)
+            finished_count += 1
+            if on_finished_slice !== nothing
+                try
+                    on_finished_slice(branch_to_slice)
+                catch err
+                    @warn "on_finished_slice callback failed" exception=(err, catch_backtrace())
+                end
+            end
+            if iszero(cc.sc)
+                feasible_solution = branch_to_slice.r
+            else
+                feasible_solution = QIP_solver_value(branch_to_slice.p.g, branch_to_slice.p.J, branch_to_slice.p.h; solver=qip_solver, time_limit=604800.0) + branch_to_slice.r
+            end
+            primal_bound = max(primal_bound, feasible_solution)
+            verbose ≥ 1 && @info "feasible solution: $feasible_solution, primal bound: $primal_bound"
+        else
+            verbose ≥ 1 && @info "cc.sc: $(cc.sc)"
+            new_slices, new_scs, lp_scores = _slice_single_lp_spin_glass_ground_counting(branch_to_slice, primal_bound, slicer, size_dict, verbose; qip_solver=qip_solver)
+            verbose ≥ 1 && @info "new_scs: $(new_scs)"
+            if !isempty(new_slices)
+                for i in length(new_slices):-1:1
+                    pushfirst!(unfinished_slices, new_slices[i])
+                    pushfirst!(scs, new_scs[i])
+                end
+            end
+        end
+
+        if !isempty(unfinished_slices)
+            verbose ≥ 1 && show_status(scs, slicer.sc_target, length(unfinished_slices), finished_count)
+        end
+    end
+
+    return finished_slices
+end
+
+function _slice_single_lp_spin_glass_ground_counting(slice::ST, primal_bound::Float64, slicer::ContractionTreeSlicer, size_dict::Dict{Int, Int}, verbose::Int; qip_solver::Symbol = :scip) where ST
+    uncompressed_code = uncompress(slice.code)
+    region, loss = ob_region(slice.p.g, uncompressed_code, slicer, slicer.region_selector, size_dict, verbose)
+    branches = optimal_branches_ground_counting_induced_sparsity(slice.p, uncompressed_code, slice.r, primal_bound, slicer, region, size_dict, verbose)
+    temp_slices = branches
+
+    n_temp = length(temp_slices)
+    lp_score_per = Vector{Float64}(undef, n_temp)
+    Threads.@threads for i in 1:n_temp
+        slice_i = temp_slices[i]
+        lp_score_per[i] = QIP_solver_bound(slice_i.p.g, slice_i.p.J, slice_i.p.h; solver=qip_solver, time_limit=100.0) + slice_i.r
+    end
+
+    new_slices = SlicedBranch[]
+    new_scs = Int[]
+    lp_scores = Float64[]
+    for i in 1:n_temp
+        slice_i = temp_slices[i]
+        lp_score = lp_score_per[i]
+        verbose ≥ 1 && @info "slice $i, lp_score: $lp_score, primal_bound: $primal_bound"
+        if lp_score > primal_bound - 0.0001
+            push!(lp_scores, lp_score)
+            push!(new_scs, complexity(slice_i).sc)
+            push!(new_slices, slice_i)
+        end
+    end
+
+    if isempty(lp_scores)
+        return new_slices, new_scs, lp_scores
+    end
+
+    graph_sizes = [nv(slice.p.g) for slice in new_slices]
+    sorted_indices = sortperm(1:length(lp_scores), by = i -> (- lp_scores[i], graph_sizes[i]))
+
+    return new_slices[sorted_indices], new_scs[sorted_indices], lp_scores[sorted_indices]
+end

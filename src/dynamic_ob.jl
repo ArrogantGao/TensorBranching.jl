@@ -1,4 +1,6 @@
 using OptimalBranching.OptimalBranchingMIS.GenericTensorNetworks: generate_tensors
+using OptimalBranching.OptimalBranchingSpinGlass: SpinGlassProblem
+using OptimalBranching.OptimalBranchingMIS.GenericTensorNetworks: SpinGlass
 
 # dynamic optimal branching for the maximum independent set problem
 # the algorithm has two phases, 1. kernelization 2. slicing via branching + tn contraction
@@ -30,6 +32,12 @@ end
 function solve_slice(branch::SlicedBranch{INT, VT, RT, MISProblem{INT, VT}}, element_type::Type, usecuda::Bool) where {INT, VT, RT}
     net = GenericTensorNetwork(IndependentSet(branch.p.g, branch.p.weights), uncompress(branch.code), Dict{Int, Int}())
     res =  Array(solve(net, SizeMax(), T = element_type, usecuda = usecuda))[].n
+    return res
+end
+
+function solve_slice(branch::SlicedBranch{INT, VT, RT, SpinGlassProblem{INT, VT}}, element_type::Type, usecuda::Bool) where {INT, VT, RT}
+    net = GenericTensorNetwork(SpinGlass(branch.p.g, branch.p.J, branch.p.h), uncompress(branch.code), Dict{Int, Int}())
+    res = Array(solve(net, SizeMax(), T = element_type, usecuda = usecuda))[].n
     return res
 end
 
