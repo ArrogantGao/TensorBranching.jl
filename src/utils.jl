@@ -605,3 +605,247 @@ function QP_bound(g::SimpleGraph, J::Vector{T}, h::Vector{T}; optimizer = SCIP.O
         end
     end
 end
+
+# ---------------------------------------------------------------------------
+# QIP integer-program solvers + symbol-dispatched entry points.
+#
+# `QIP_bound` / `QIP_value` are the public, solver-agnostic API: they take a
+# `qip_solver` symbol that selects between SCIP (always available, no license)
+# and the commercial solvers Gurobi / CPLEX (loaded via Julia 1.9+ package
+# extensions — see ext/TensorBranching{Gurobi,CPLEX}Ext.jl). Default
+# `qip_solver=:scip` so the package works out of the box without any
+# commercial license.
+# ---------------------------------------------------------------------------
+
+"""
+    _QIP_bound_scip(g, J, h; optimizer=SCIP.Optimizer, time_limit=10.0)
+
+SCIP-backed implementation of [`QIP_bound`](@ref). Solves the spin-glass
+maximum as a 0/1 integer quadratic program and returns the dual
+`objective_bound` shifted by `sum(J) + sum(h)`.
+"""
+function _QIP_bound_scip(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                         optimizer = SCIP.Optimizer,
+                         time_limit::Float64 = 10.0) where T
+    n = nv(g)
+    c = [-2*h[i] for i in 1:n]
+    for (idx, e) in enumerate(edges(g))
+        i = src(e); j = dst(e)
+        c[i] += -2*J[idx]
+        c[j] += -2*J[idx]
+    end
+
+    model = Model(optimizer)
+    set_silent(model)
+    set_time_limit_sec(model, time_limit)
+
+    @variable(model, 0 <= x[i = 1:n] <= 1, Int)
+
+    quadratic_terms = [4*J[idx] * x[src(e)] * x[dst(e)] for (idx, e) in enumerate(edges(g))]
+    quadratic_obj = isempty(quadratic_terms) ? 0.0 : sum(quadratic_terms)
+
+    linear_obj = sum(c[i] * x[i] for i in 1:n)
+    @objective(model, Max, quadratic_obj + linear_obj)
+
+    t0 = time()
+    optimize!(model)
+    elapsed = time() - t0
+
+    status = termination_status(model)
+    println("QIP_bound: solver finished in $(round(elapsed; digits=3)) s (time_limit=$(time_limit) s, status=$status)")
+
+    J_sum = isempty(J) ? zero(T) : sum(J)
+    h_sum = isempty(h) ? zero(T) : sum(h)
+
+    if status == JuMP.MOI.OPTIMAL || status == JuMP.MOI.LOCALLY_SOLVED
+        try
+            obj_bound = objective_bound(model)
+            return obj_bound + J_sum + h_sum
+        catch e
+            error("Failed to get objective value or bound from SCIP: $e")
+        end
+    else
+        try
+            obj_bound = objective_bound(model)
+            return obj_bound + J_sum + h_sum
+        catch e
+            error("QP optimization failed with status: $status, and failed to get bound: $e")
+        end
+    end
+end
+
+
+"""
+    _QIP_value_scip(g, J, h; optimizer=SCIP.Optimizer, time_limit=10.0)
+
+SCIP-backed implementation of [`QIP_value`](@ref). Returns the *primal*
+`objective_value` of the best feasible integer solution, shifted by
+`sum(J) + sum(h)`. Returns `-Inf` if no feasible point was found.
+"""
+function _QIP_value_scip(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                         optimizer = SCIP.Optimizer,
+                         time_limit::Float64 = 10.0) where T
+    n = nv(g)
+    c = [-2*h[i] for i in 1:n]
+    for (idx, e) in enumerate(edges(g))
+        i = src(e); j = dst(e)
+        c[i] += -2*J[idx]
+        c[j] += -2*J[idx]
+    end
+
+    model = Model(optimizer)
+    set_silent(model)
+    set_time_limit_sec(model, time_limit)
+
+    @variable(model, 0 <= x[i = 1:n] <= 1, Int)
+
+    quadratic_terms = [4*J[idx] * x[src(e)] * x[dst(e)] for (idx, e) in enumerate(edges(g))]
+    quadratic_obj = isempty(quadratic_terms) ? 0.0 : sum(quadratic_terms)
+
+    linear_obj = isempty(c) ? 0.0 : sum(c[i] * x[i] for i in 1:n)
+    @objective(model, Max, quadratic_obj + linear_obj)
+
+    t0 = time()
+    optimize!(model)
+    elapsed = time() - t0
+
+    status = termination_status(model)
+    println("QIP_value: solver finished in $(round(elapsed; digits=3)) s (time_limit=$(time_limit) s, status=$status)")
+
+    J_sum = isempty(J) ? zero(T) : sum(J)
+    h_sum = isempty(h) ? zero(T) : sum(h)
+
+    if primal_status(model) != JuMP.MOI.FEASIBLE_POINT
+        @warn "QIP_value: no feasible point found (status=$status, primal_status=$(primal_status(model))); returning -Inf"
+        return -Inf
+    end
+
+    try
+        obj_val = objective_value(model)
+        return obj_val + J_sum + h_sum
+    catch e
+        error("QIP_value: failed to get objective value from SCIP (status=$status): $e")
+    end
+end
+
+
+"""
+    QIP_solver_bound(g, J, h; solver=:gurobi, time_limit=10.0, threads=0, verbose=false)
+
+Dispatch wrapper that routes to a backend-specific QIP **dual** bound solver
+(commercial only). `solver` ∈ {`:gurobi`, `:cplex`}. Requires the
+corresponding package extension (loaded by `using Gurobi` /
+`using CPLEX`).
+"""
+function QIP_solver_bound(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                          solver::Symbol = :gurobi,
+                          time_limit::Float64 = 10.0,
+                          threads::Int = 0,
+                          verbose::Bool = false) where T
+    if solver === :gurobi
+        return QIP_gurobi_bound(g, J, h; time_limit=time_limit, threads=threads, verbose=verbose)
+    elseif solver === :cplex
+        return QIP_cplex_bound(g, J, h; time_limit=time_limit, threads=threads, verbose=verbose)
+    else
+        throw(ArgumentError("unknown QIP solver: $solver, expected :gurobi or :cplex"))
+    end
+end
+
+
+"""
+    QIP_solver_value(g, J, h; solver=:gurobi, time_limit=10.0, threads=0, verbose=false)
+
+Dispatch wrapper that routes to a backend-specific QIP **primal** value solver
+(commercial only). `solver` ∈ {`:gurobi`, `:cplex`}. Requires the
+corresponding package extension (loaded by `using Gurobi` /
+`using CPLEX`).
+"""
+function QIP_solver_value(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                          solver::Symbol = :gurobi,
+                          time_limit::Float64 = 10.0,
+                          threads::Int = 0,
+                          verbose::Bool = false) where T
+    if solver === :gurobi
+        return QIP_value_gurobi(g, J, h; time_limit=time_limit, threads=threads, verbose=verbose)
+    elseif solver === :cplex
+        return QIP_value_cplex(g, J, h; time_limit=time_limit, threads=threads, verbose=verbose)
+    else
+        throw(ArgumentError("unknown QIP solver: $solver, expected :gurobi or :cplex"))
+    end
+end
+
+
+"""
+    QIP_bound(g, J, h; qip_solver=:scip, kwargs...)
+
+Solver-agnostic entry point for the spin-glass QIP **dual** bound. Routes
+to a SCIP body (always available) or to commercial backends (`:gurobi`,
+`:cplex`) loaded via Julia 1.9+ package extensions. Default `qip_solver=:scip`
+so the package works without any commercial license.
+
+`kwargs...` are forwarded to the backend (SCIP accepts `optimizer`,
+`time_limit`; commercial backends accept `time_limit`, `threads`, `verbose`).
+"""
+function QIP_bound(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                   qip_solver::Symbol = :scip, kwargs...) where T
+    if qip_solver === :scip
+        return _QIP_bound_scip(g, J, h; kwargs...)
+    elseif qip_solver === :gurobi
+        try
+            return QIP_gurobi_bound(g, J, h; kwargs...)
+        catch e
+            if e isa MethodError
+                error("QIP_bound: qip_solver=:gurobi requires the TensorBranchingGurobiExt extension. Run `using Gurobi` (in addition to `using TensorBranching`) to load it.")
+            end
+            rethrow()
+        end
+    elseif qip_solver === :cplex
+        try
+            return QIP_cplex_bound(g, J, h; kwargs...)
+        catch e
+            if e isa MethodError
+                error("QIP_bound: qip_solver=:cplex requires the TensorBranchingCPLEXExt extension. Run `using CPLEX` (in addition to `using TensorBranching`) to load it.")
+            end
+            rethrow()
+        end
+    else
+        throw(ArgumentError("unknown qip_solver: $qip_solver, expected :scip, :gurobi, or :cplex"))
+    end
+end
+
+
+"""
+    QIP_value(g, J, h; qip_solver=:scip, kwargs...)
+
+Solver-agnostic entry point for the spin-glass QIP **primal** value. Routes
+to a SCIP body (always available) or to commercial backends (`:gurobi`,
+`:cplex`) loaded via Julia 1.9+ package extensions. Default `qip_solver=:scip`
+so the package works without any commercial license. Returns `-Inf` if no
+feasible point was found.
+"""
+function QIP_value(g::SimpleGraph, J::Vector{T}, h::Vector{T};
+                   qip_solver::Symbol = :scip, kwargs...) where T
+    if qip_solver === :scip
+        return _QIP_value_scip(g, J, h; kwargs...)
+    elseif qip_solver === :gurobi
+        try
+            return QIP_value_gurobi(g, J, h; kwargs...)
+        catch e
+            if e isa MethodError
+                error("QIP_value: qip_solver=:gurobi requires the TensorBranchingGurobiExt extension. Run `using Gurobi` (in addition to `using TensorBranching`) to load it.")
+            end
+            rethrow()
+        end
+    elseif qip_solver === :cplex
+        try
+            return QIP_value_cplex(g, J, h; kwargs...)
+        catch e
+            if e isa MethodError
+                error("QIP_value: qip_solver=:cplex requires the TensorBranchingCPLEXExt extension. Run `using CPLEX` (in addition to `using TensorBranching`) to load it.")
+            end
+            rethrow()
+        end
+    else
+        throw(ArgumentError("unknown qip_solver: $qip_solver, expected :scip, :gurobi, or :cplex"))
+    end
+end

@@ -42,6 +42,13 @@ end
     _should_run("io") && include("io.jl")
 end
 
+@testset "extensions" begin
+    if _should_run("extensions")
+        include("ext/gurobi.jl")
+        include("ext/cplex.jl")
+    end
+end
+
 @testset "slice drivers" begin
     if _should_run("slice drivers")
         include("slice_mis_counting.jl")

@@ -22,7 +22,17 @@ TreeWidthSolver = "7d267fc5-9ace-409f-a54c-cd2374872a55"
 TropicalNumbers = "b3a74e9c-7526-4576-a4eb-79c0d4c32334"
 UnicodePlots = "b8865327-cd53-5732-bb35-84acbb429228"
 
+[weakdeps]
+CPLEX  = "a076750e-1247-5638-91d2-ce28b192dca0"
+Gurobi = "2e9cd046-0924-5485-92f1-d5272153d98b"
+
+[extensions]
+TensorBranchingGurobiExt = "Gurobi"
+TensorBranchingCPLEXExt  = "CPLEX"
+
 [compat]
+CPLEX  = "1"
+Gurobi = "1"
 AbstractTrees = "0.4.5"
 CSV = "0.10.15"
 DataFrames = "1.7.0"
