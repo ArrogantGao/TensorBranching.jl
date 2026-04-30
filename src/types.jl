@@ -1,5 +1,5 @@
 using OMEinsum: getixsv, getiyv, LeafString, flatten, _flatten, isleaf, decorate
-using OMEinsum.OMEinsumContractionOrders: IncidenceList, parse_eincode, eo2ct, ContractionTree
+using OMEinsum.OMEinsumContractionOrders: IncidenceList, parse_eincode, ContractionTree, tree_greedy, contract_tree!
 using TensorBranching.GenericTensorNetworks: rawcode
 using OptimalBranching.OptimalBranchingCore: IPSolver, LPSolver
 

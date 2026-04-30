@@ -35,6 +35,7 @@ export dynamic_ob_mis
 export saveslices, loadslices
 
 include("types.jl")
+include("eo2ct.jl")
 include("utils.jl")
 include("decompose.jl")
 
