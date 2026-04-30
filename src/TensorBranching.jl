@@ -35,6 +35,9 @@ export induced_spin_glass_subproblem
 # dynamic ob
 export kernelize, initialize_code, contract_slices
 export slice, slice_bfs, slice_bfs_rw, slice_dfs_lp
+export slice_bfs_counting, slice_bfs_ground_counting
+export slice_dfs_ground, slice_dfs_ground_counting
+export slice_dfs_lp_ground, slice_dfs_lp_ground_counting
 export dynamic_ob_mis
 export optimal_branches_ground_counting, optimal_branches_ground_counting_induced_sparsity, optimal_branches_counting
 
@@ -51,6 +54,7 @@ include("dynamic_ob.jl")
 include("kernelize.jl")
 include("slice.jl")
 include("branch.jl")
+include("slice_drivers.jl")
 include("refine.jl")
 
 # io functions

@@ -13,7 +13,7 @@ using Test
 const _TB_TESTS_RAW = get(ENV, "TB_TESTS", "")
 const _TB_SUBSETS = isempty(_TB_TESTS_RAW) ? String[] : split(_TB_TESTS_RAW, ',', keepempty=false) .|> strip .|> String
 const _TB_SLOW = get(ENV, "TB_SLOW", "0") == "1"
-const _TB_SLOW_TESTSETS = ("dynamic ob",)
+const _TB_SLOW_TESTSETS = ("dynamic ob", "slice drivers")
 
 _should_run(name) = (isempty(_TB_SUBSETS) || name in _TB_SUBSETS) &&
                     (name ∉ _TB_SLOW_TESTSETS || _TB_SLOW)
@@ -40,4 +40,14 @@ end
 
 @testset "io" begin
     _should_run("io") && include("io.jl")
+end
+
+@testset "slice drivers" begin
+    if _should_run("slice drivers")
+        include("slice_mis_counting.jl")
+        include("slice_mis_ground_counting.jl")
+        include("slice_spin_glass_ground.jl")
+        include("slice_spin_glass_ground_counting.jl")
+        include("generate_branch_spin_glass.jl")
+    end
 end
